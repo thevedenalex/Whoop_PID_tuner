@@ -1,7 +1,7 @@
 // Tuning engine: base racing tunes for 65/75 mm whoops + corrections from
 // AUW (components), actual rates and blackbox log metrics.
 
-import { goals, responseScore, summarizeResponse } from './response'
+import { responseScore, summarizeResponse } from './response'
 import type { LogMetrics } from '../analyze/metrics'
 import { ITERM_RELAX_MODES, ITERM_RELAX_TYPES, LPF_TYPES, type LogSettings } from '../bbl/settings'
 import type { FrameClass, InfluenceRule } from './catalog'
@@ -456,10 +456,7 @@ export function computeTune(input: TuneInput): TuneResult {
     if (k in sLog.other) return sLog.other[k] ?? null
     return null
   }
-  const cli: string[] = [
-    sLog ? '# PID Lab — ' + goals[prof] + ' · только отличия от настроек в логе'
-      : '# PID Lab — ' + input.frameClass + ' mm, AUW ' + input.auw.toFixed(1) + ' g',
-  ]
+  const cli: string[] = []
   const labels: Record<string, readonly string[]> = {
     gyro_lpf2_type: LPF_TYPES,
     dterm_lpf1_type: LPF_TYPES,
@@ -484,8 +481,7 @@ export function computeTune(input: TuneInput): TuneResult {
   pushSet('d_yaw', pid.yaw.d)
   for (const k of Object.keys(filters)) pushSet(k, filters[k])
   for (const k of Object.keys(other)) pushSet(k, other[k])
-  if (!cliAvailable) cli.length = 0
-  else if (cli.length > 1) cli.push('save')
+  if (cli.length > 0) cli.push('save')
 
   return {
     advice,

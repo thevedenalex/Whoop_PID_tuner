@@ -106,11 +106,11 @@ describe('Blackbox and CLI regressions', () => {
     const data = { ...input, metrics, logSettings: settings }
     const sharp = computeTune(data)
     expect(sharp.score).not.toBeNull()
-    expect(sharp.cli.slice(1)).toEqual(['set f_roll = 97', 'set f_pitch = 210', 'save'])
-    expect(computeTune({ ...data, profile: 'soft' }).cli.slice(1)).toEqual(['set f_roll = 93', 'save'])
+    expect(sharp.cli).toEqual(['set f_roll = 97', 'set f_pitch = 210', 'save'])
+    expect(computeTune({ ...data, profile: 'soft' }).cli).toEqual(['set f_roll = 93', 'save'])
     expect(computeTune({ ...data, logUsable: false }).cli).toEqual([])
-    expect(computeTune({ ...data, logSettings }).cli.slice(1)).toEqual([])
-    expect(computeTune({ ...data, metrics: { ...metrics, motorSatPct: 5 } }).cli.slice(1)).toEqual([])
+    expect(computeTune({ ...data, logSettings }).cli).toEqual([])
+    expect(computeTune({ ...data, metrics: { ...metrics, motorSatPct: 5 } }).cli).toEqual([])
     expect(extractLogSettings({ ...headers, ff_weight: '100,,100' })?.other.f_roll).toBeUndefined()
     expect(settings?.other.f_roll).toBe(100)
     metrics.axes[2].tracking = { ...tracking, offsetMs: 4, lagShare: 0.9, leadShare: 0.05 }

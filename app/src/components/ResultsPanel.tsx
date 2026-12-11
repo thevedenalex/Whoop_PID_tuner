@@ -80,7 +80,6 @@ export default function ResultsPanel(props: {
 
   const cliLines = tune.cli.filter((line) => line !== 'save')
   const isDemo = log?.headers['Firmware revision']?.includes('(SYNTHETIC DEMO)')
-  if (isDemo && cliLines.length) cliLines.unshift('# Синтетический пример для демонстрации')
   if (tune.cliAvailable && pidDirty) {
     for (const axis of AXIS) {
       for (const term of ['p', 'i', 'd'] as const) {
