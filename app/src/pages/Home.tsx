@@ -44,7 +44,7 @@ export default function Home() {
   const [switching, setSwitching] = useState(false)
   const [logError, setLogError] = useState(null as string | null)
   const [profile, setProfile] = useState('race' as SharpnessProfile)
-  const [resultsTab, setResultsTab] = useState('pid')
+  const [resultsTab, setResultsTab] = useState('cli')
 
   const [rows, setRows] = useState<Snapshot[]>([])
   const current = loaded ? snapshot(loaded) : null
@@ -118,7 +118,7 @@ export default function Home() {
           <nav aria-label="Рабочая область" className="header-nav">
             <a href="#blackbox">Blackbox</a>
             <a href="#setup">Конфигурация</a>
-            <a href="#results" onClick={() => setResultsTab('pid')}>Результаты</a>
+            <a href="#results" onClick={() => setResultsTab('cli')}>Результаты</a>
           </nav>
           <SettingsIO
             rates={rates}
@@ -184,7 +184,7 @@ export default function Home() {
             <ResponseComparison rows={rows} current={current} profile={profile} onProfile={setProfile}
               onReset={() => setRows(current ? [current] : [])} />
           )}
-          <ResultsPanel source={loaded ? loaded.fileName + ' · №' + (loaded.log.logIndex + 1) : undefined} key={current?.id ?? (loaded ? loaded.fileName + ':' + log?.logIndex : 'preset')} tune={tune} metrics={metrics} hasLog={loaded !== null} log={log} logSettings={logSettings} tab={resultsTab} onTab={setResultsTab} />
+          <ResultsPanel profile={profile} source={loaded ? loaded.fileName + ' · №' + (loaded.log.logIndex + 1) : undefined} key={current?.id ?? (loaded ? loaded.fileName + ':' + log?.logIndex : 'preset')} tune={tune} metrics={metrics} hasLog={loaded !== null} log={log} logSettings={logSettings} tab={resultsTab} onTab={setResultsTab} />
         </section>
 
         <footer className="workspace-footer">

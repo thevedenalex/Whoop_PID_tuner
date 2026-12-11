@@ -22,6 +22,9 @@ import type { LogMetrics } from '@/lib/analyze/metrics'
 import { LPF_TYPES, type LogSettings } from '@/lib/bbl/settings'
 import type { ParsedLog } from '@/lib/bbl/types'
 import { AXIS } from '@/lib/bbl/types'
+import GyroSpectrum from '@/components/GyroSpectrum'
+import { goals } from '@/lib/tune/response'
+import type { SharpnessProfile } from '@/lib/tune/engine'
 import LogCharts from '@/components/LogCharts'
 import { getField } from '@/lib/bbl/parser'
 
@@ -47,6 +50,7 @@ function StatCard(props: { title: string; value: string; ok?: boolean | null; hi
 }
 
 export default function ResultsPanel(props: {
+  profile: SharpnessProfile
   source?: string
   tune: TuneResult
   metrics: LogMetrics | null
@@ -148,8 +152,9 @@ export default function ResultsPanel(props: {
     <section className="space-y-3 rounded-xl border border-primary/25 bg-primary/5 p-4">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="min-w-0">
-          <h3 className="text-sm font-semibold">{isDemo ? 'Пример CLI · демо' : hasCommands ? 'Готовый CLI для Betaflight' :
+          <h3 className="text-sm font-semibold">{isDemo ? 'Пример CLI · демо' : hasCommands ? (hasLog ? 'Готовый CLI для Betaflight' : 'Рекомендованный стартовый тюн') :
             tune.cliAvailable ? 'Корректировки не выбраны' : 'CLI недоступен'}</h3>
+          {!hasLog && <p className="text-xs text-muted-foreground">{goals[props.profile]} · {tune.frameClass} мм · {tune.auw.toFixed(1)} г</p>}
           {props.source && <p className="break-all text-xs text-muted-foreground">{props.source}</p>}
         </div>
         {hasCommands && <Button size="sm" onClick={() => void copyCli()} className="gap-2">
@@ -164,7 +169,7 @@ export default function ResultsPanel(props: {
         )}
         {!isDemo && <p className="text-xs text-muted-foreground">{hasLog
           ? 'Сохраните резервную копию. Вставьте команды в CLI активного профиля из этого лога. Команда save сохранит изменения и перезагрузит контроллер.'
-          : 'Сверьте активный PID-профиль перед применением.'}</p>}
+          : 'Пресет рассчитан по комплектующим, весу и цели. Для точной настройки по отклику и вибрациям загрузите Blackbox. Сверьте активный PID-профиль перед применением.'}</p>}
       </> : <p className="text-sm text-muted-foreground">{tune.warnings[0] ??
         'По доступным данным нет обоснованных изменений. Исходные настройки сохранены, вставлять команды не нужно.'}</p>}
     </section>
@@ -420,7 +425,10 @@ export default function ResultsPanel(props: {
             {!log || !metrics ? (
               <p className="text-sm text-muted-foreground">Сначала загрузите .bbl-лог.</p>
             ) : (
-              <LogCharts log={log} metrics={metrics} />
+              <>
+                <GyroSpectrum metrics={metrics} filters={tune.filters} original={logSettings?.filters} />
+                <LogCharts log={log} metrics={metrics} />
+              </>
             )}
           </TabsContent>
 

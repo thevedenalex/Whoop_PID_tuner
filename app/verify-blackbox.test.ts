@@ -57,6 +57,8 @@ describe('Blackbox and CLI regressions', () => {
     const tune = (h: typeof headers) => computeTune({ ...input, metrics, logSettings: extractLogSettings(h) })
     const result = tune(headers)
     expect(metrics.resonances).toHaveLength(2)
+    const strongest = metrics.spectrum.reduce((a, b) => a.roll > b.roll ? a : b)
+    expect(Math.abs(strongest.hz - 183)).toBeLessThan(3)
     expect(Math.abs(result.filters.gyro_notch1_hz - 183)).toBeLessThan(3)
     expect(Math.abs(result.filters.gyro_notch2_hz - 290)).toBeLessThan(3)
     expect(result.cli.filter(l => l.includes('gyro_notch'))).toHaveLength(4)
@@ -68,7 +70,9 @@ describe('Blackbox and CLI regressions', () => {
     log.data['gyroADC[0]'] = Float32Array.from(log.data.time, (_, i) => 12 * tone(130 + i * 100 / n, i))
     expect(analyzeLog(log).resonances).toEqual([])
     log.data['setpoint[3]'].fill(400)
-    expect(analyzeLog(log).resonances).toBeNull()
+    const fixedThrottle = analyzeLog(log)
+    expect(fixedThrottle.resonances).toBeNull()
+    expect(fixedThrottle.spectrum.length).toBeGreaterThan(0)
   })
 
   it('assesses continuous turns without treating them as steps', () => {

@@ -40,8 +40,15 @@ export interface Peak {
   rms: number
 }
 
-export function detectResonances(gyro: NumArr[], commands: NumArr[], time: NumArr, throttle: NumArr,
-  valid: Uint8Array, rate: number): Peak[] | null {
+export interface SpectrumBin {
+  hz: number
+  roll: number
+  pitch: number
+  yaw: number
+}
+
+export function analyzeSpectrum(gyro: NumArr[], commands: (NumArr | null)[], time: NumArr, throttle: NumArr,
+  valid: Uint8Array, rate: number): { bins: SpectrumBin[]; peaks: Peak[] | null } | null {
   if (rate < 500 || rate > 16000) return null
   const size = 2 ** Math.round(Math.log2(rate / 4))
   const windows: { start: number; gas: number }[] = []
@@ -63,13 +70,21 @@ export function detectResonances(gyro: NumArr[], commands: NumArr[], time: NumAr
   const step = 1e6 * (size - 1) / durations[Math.floor(durations.length / 2)] / size
   windows.sort((a, b) => a.gas - b.gas)
   const third = Math.floor(windows.length / 3)
-  if (third < 4 || windows[windows.length - 1 - Math.floor(third / 2)].gas - windows[Math.floor(third / 2)].gas < 12) return null
+  const enoughThrottle = third >= 4 &&
+    windows[windows.length - 1 - Math.floor(third / 2)].gas - windows[Math.floor(third / 2)].gas >= 12
+  const averaged: SpectrumBin[] = Array.from({
+    length: Math.min(size / 2 - 1, Math.ceil(900 / step)),
+  }, (_, i) => ({ hz: (i + 1) * step, roll: 0, pitch: 0, yaw: 0 }))
 
   const peaks: Peak[] = []
   for (const [axis, signal] of gyro.entries()) {
     const frames = windows.map(({ start }) => {
       const power = spectrum(signal, start, size)
-      const command = spectrum(commands[axis], start, size)
+      const key = (['roll', 'pitch', 'yaw'] as const)[axis]
+      averaged.forEach((bin, i) => { bin[key] += power[i + 1] / windows.length })
+      const setpoint = commands[axis]
+      if (!enoughThrottle || !setpoint) return new Map<number, number>()
+      const command = spectrum(setpoint, start, size)
       const bins = new Map<number, number>()
       for (let k = Math.ceil(90 / step); k <= Math.min(800 / step, size * 0.4); k++) {
         const peak = power[k]
@@ -109,5 +124,5 @@ export function detectResonances(gyro: NumArr[], commands: NumArr[], time: NumAr
   for (const peak of peaks.sort((a, b) => b.hits * b.rms ** 2 - a.hits * a.rms ** 2)) {
     if (distinct.every(p => Math.abs(p.hz - peak.hz) > 2 * Math.max(p.hz - p.cutoff, peak.hz - peak.cutoff))) distinct.push(peak)
   }
-  return distinct
+  return { bins: averaged, peaks: enoughThrottle && commands.every(Boolean) ? distinct : null }
 }
