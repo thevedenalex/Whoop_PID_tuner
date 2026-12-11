@@ -54,6 +54,15 @@ export function extractLogSettings(h: BblHeaders): LogSettings | null {
     'feedforward_boost', 'feedforward_transition', 'motor_output_limit']) {
     read(other, key)
   }
+  const centers = (h.gyro_notch_hz ?? '').split(',').map(parseNum)
+  const cutoffs = (h.gyro_notch_cutoff ?? '').split(',').map(parseNum)
+  if (centers.length === 2 && cutoffs.length === 2 &&
+    [...centers, ...cutoffs].every(v => Number.isInteger(v) && v >= 0)) {
+    centers.forEach((center, i) => {
+      filters['gyro_notch' + (i + 1) + '_hz'] = center
+      filters['gyro_notch' + (i + 1) + '_cutoff'] = cutoffs[i]
+    })
+  }
   const ff = (h.ff_weight ?? '').split(',').map(parseNum)
   if (ff.length === 3 && ff.every(v => Number.isInteger(v) && v >= 0 && v <= 1000)) {
     other.f_roll = ff[0]

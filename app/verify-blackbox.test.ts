@@ -39,6 +39,38 @@ function fixture(continuous: boolean): ParsedLog {
 }
 
 describe('Blackbox and CLI regressions', () => {
+  it('exports persistent peaks, protects existing notches and rejects moving motor tones', () => {
+    const log = fixture(true)
+    const n = 9000
+    log.frameCount = n
+    log.durationMs = n - 1
+    const gas = (i: number) => 25 + 50 * i / n
+    for (const field of Object.keys(log.data)) log.data[field] = new Float32Array(n)
+    log.data.time = Float64Array.from({ length: n }, (_, i) => i * 1000)
+    log.data['setpoint[3]'] = Float32Array.from(log.data.time, (_, i) => gas(i) * 10)
+    log.data['motor[0]'].fill(1200)
+    const tone = (hz: number, i: number) => Math.sin(2 * Math.PI * hz * i / 1000)
+    log.data['gyroADC[0]'] = Float32Array.from(log.data.time, (_, i) => 14 * tone(183, i) + 8 * tone(290, i))
+    const headers = { rollPID: '48,78,34', pitchPID: '50,82,36', yawPID: '46,72,0',
+      gyro_notch_hz: '0,0', gyro_notch_cutoff: '0,0' }
+    const metrics = analyzeLog(log)
+    const tune = (h: typeof headers) => computeTune({ ...input, metrics, logSettings: extractLogSettings(h) })
+    const result = tune(headers)
+    expect(metrics.resonances).toHaveLength(2)
+    expect(Math.abs(result.filters.gyro_notch1_hz - 183)).toBeLessThan(3)
+    expect(Math.abs(result.filters.gyro_notch2_hz - 290)).toBeLessThan(3)
+    expect(result.cli.filter(l => l.includes('gyro_notch'))).toHaveLength(4)
+    expect(result.filters.gyro_notch1_cutoff).toBeLessThan(result.filters.gyro_notch1_hz)
+    const occupied = tune({ ...headers, gyro_notch_hz: '185,0', gyro_notch_cutoff: '170,0' })
+    expect(occupied.cli.join(' ')).not.toContain('gyro_notch1')
+    expect(occupied.filters.gyro_notch2_hz).toBe(result.filters.gyro_notch2_hz)
+    expect(computeTune({ ...input, metrics }).cli.join(' ')).not.toContain('gyro_notch')
+    log.data['gyroADC[0]'] = Float32Array.from(log.data.time, (_, i) => 12 * tone(130 + i * 100 / n, i))
+    expect(analyzeLog(log).resonances).toEqual([])
+    log.data['setpoint[3]'].fill(400)
+    expect(analyzeLog(log).resonances).toBeNull()
+  })
+
   it('assesses continuous turns without treating them as steps', () => {
     const log = fixture(true)
     const turn = (i: number) => 180 * Math.sin(i * Math.PI / 100)

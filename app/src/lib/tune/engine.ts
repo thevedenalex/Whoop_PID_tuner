@@ -319,12 +319,47 @@ export function computeTune(input: TuneInput): TuneResult {
         ? 'Для сравнения отклика включите запись gyroADC и setpoint в Blackbox.'
         : 'Мало пригодных манёвров. Выберите более длинную запись с несколькими поворотами и сменами направления.')
     }
+    const peaks = m.resonances
+    if (!peaks?.length) {
+      advice.push({
+        title: 'Резонансы рамы',
+        action: peaks ? 'Устойчивых узких пиков на разных уровнях газа не обнаружено.'
+          : 'Недостаточно данных для подбора статического notch-фильтра.',
+        detail: peaks ? 'Анализ выполнен по записанному сигналу gyroADC после фильтрации.'
+          : 'Нужны непрерывные участки на разных уровнях газа, гироскоп, сетпоинт и частота записи от 500 Гц.',
+      })
+    } else {
+      const slots = ['gyro_notch1', 'gyro_notch2']
+      for (const peak of peaks) {
+        const covered = slots.some(key => {
+          const center = filters[key + '_hz']
+          const cutoff = filters[key + '_cutoff']
+          return center > cutoff && cutoff > 0 && Math.abs(center - peak.hz) <= Math.max(center - cutoff, peak.hz - peak.cutoff)
+        })
+        const free = slots.find(key => filters[key + '_hz'] === 0)
+        let action: string
+        if (!cliAvailable || !sLog) action = 'Экспорт для этой записи недоступен.'
+        else if (covered) action = 'Пик уже попадает в полосу действующего notch-фильтра.'
+        else if (!free) action = 'В заголовке нет подтверждённого свободного статического notch-фильтра.'
+        else {
+          filters[free + '_hz'] = peak.hz
+          filters[free + '_cutoff'] = peak.cutoff
+          action = free + ' · центр ' + peak.hz + ' Гц, нижняя граница ' + peak.cutoff + ' Гц. Настройка общая для всех профилей.'
+        }
+        advice.push({
+          title: 'Возможный резонанс · ' + peak.hz + ' Гц',
+          action,
+          detail: peak.axis + ' · ' + peak.hits + ' окон на трёх уровнях газа · RMS ' + peak.rms.toFixed(1) +
+            ' °/с. По гироскопу нельзя однозначно определить источник вибрации.',
+        })
+      }
+    }
     if (m.noiseFullDps !== null && m.noiseHoverDps !== null && !highNoise) {
       advice.push({
         title: 'Фильтрация',
         detail: 'Остаточный шум на малом газе ' + m.noiseHoverDps.toFixed(1) + ' °/с, на высоком — ' +
           m.noiseFullDps.toFixed(1) + ' °/с.',
-        action: 'Фильтры без изменений. Уровень остаточного шума не требует усиления фильтрации.',
+        action: 'Общий уровень шума не требует снижения частоты среза Gyro LPF2.',
       })
     }
     if (cliAvailable && m.hasGyro && m.flight.frames >= 100) {

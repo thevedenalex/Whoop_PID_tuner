@@ -4,6 +4,7 @@
 //  - motor saturation time
 //  - I-term load at hover
 
+import { detectResonances, type Peak } from './resonance'
 import type { NumArr, ParsedLog } from '../bbl/types'
 import { getVec, getField, getThrottlePct } from '../bbl/parser'
 
@@ -55,6 +56,7 @@ export interface FlightInfo {
 }
 
 export interface LogMetrics {
+  resonances: Peak[] | null
   axes: AxisMetrics[]
   noiseHoverDps: number | null
   noiseFullDps: number | null
@@ -217,6 +219,7 @@ export function analyzeLog(log: ParsedLog): LogMetrics {
 
   const metrics: LogMetrics = {
     axes: [0, 1, 2].map(() => ({ ...EMPTY_AXIS })),
+    resonances: null,
     noiseHoverDps: null,
     noiseFullDps: null,
     noiseRatio: null,
@@ -461,6 +464,7 @@ export function analyzeLog(log: ParsedLog): LogMetrics {
         for (let i = 0; i < n; i++) if (motor[i] >= limit) valid[i] = 0
       }
     }
+    if (throttleRaw) metrics.resonances = detectResonances(gyro as NumArr[], sp as NumArr[], time, throttleRaw, valid, hz)
     for (let a = 0; a < 3; a++) {
       metrics.axes[a].tracking = measureTracking(sp[a] as NumArr, gyro[a] as NumArr, time, valid, hz)
     }

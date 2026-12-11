@@ -160,6 +160,9 @@ export default function ResultsPanel(props: {
       </div>
       {hasCommands ? <>
         <pre className="scroll-slim overflow-auto rounded-lg bg-black/50 p-3 font-mono-data text-xs leading-relaxed max-h-72">{cliText}</pre>
+        {cliLines.some(line => line.startsWith('set gyro_notch')) && (
+          <p className="text-xs text-amber-400">Статические notch-фильтры гироскопа действуют во всех PID-профилях.</p>
+        )}
         {!isDemo && <p className="text-xs text-muted-foreground">{hasLog
           ? 'Сохраните резервную копию. Вставьте команды в CLI активного профиля из этого лога. Команда save сохранит изменения и перезагрузит контроллер.'
           : 'Сверьте активный PID-профиль перед применением.'}</p>}
