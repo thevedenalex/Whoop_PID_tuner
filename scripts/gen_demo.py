@@ -330,16 +330,24 @@ H vbatcellvoltage:330,350,430,440
 H currentSensor:0,0
 H looptime:125
 H gyro_lpf1_type:PT1
+H gyro_lpf1_static_hz:0
+H gyro_lpf1_dyn_hz:0,0
 H gyro_lpf2_type:PT1
+H gyro_lpf2_static_hz:300
+H rollPID:48,78,34
+H pitchPID:50,82,36
+H yawPID:46,72,0
 H rates_type:3
 H rc_rates:33,33,26
 H rc_expo:15,15,15
 H rates:72,70,56
-H tpa:0
+H tpa_rate:0
 H tpa_breakpoint:1650
 H motor_pwm_protocol:DSHOT300
 H dterm_lpf1_type:PT1
+H dterm_lpf1_dyn_hz:60,110
 H dterm_lpf2_type:PT1
+H dterm_lpf2_static_hz:150
 H Craft name:TW65-racer
 H Firmware type:Betaflight
 H Firmware revision:4.5.1 (SYNTHETIC DEMO)

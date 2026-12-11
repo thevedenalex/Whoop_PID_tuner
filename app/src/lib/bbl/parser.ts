@@ -60,32 +60,22 @@ function parseIntList(s: string): number[] {
     .filter((x) => !isNaN(x))
 }
 
-function findLogStart(buf: Uint8Array, index: number): number {
-  let found = 0
-  for (let i = 0; i + HEADER_MAGIC.length < buf.length; i++) {
-    if (asciiAt(buf, i, HEADER_MAGIC.length) === HEADER_MAGIC) {
-      if (found === index) return i
-      found++
-      i += HEADER_MAGIC.length
-    }
-  }
-  return -1
-}
-
 // Смещения начала каждого лога в файле (для выбора лога и оценки его размера)
 export function listLogStarts(buf: Uint8Array): number[] {
   const starts: number[] = []
-  for (let i = 0; i + HEADER_MAGIC.length < buf.length; i++) {
+  const firstByte = HEADER_MAGIC.charCodeAt(0)
+  let i = buf.indexOf(firstByte)
+  while (i >= 0 && i + HEADER_MAGIC.length <= buf.length) {
     if (asciiAt(buf, i, HEADER_MAGIC.length) === HEADER_MAGIC) {
       starts.push(i)
-      i += HEADER_MAGIC.length
     }
+    i = buf.indexOf(firstByte, i + 1)
   }
   return starts
 }
 
 export function countLogs(buf: Uint8Array): number {
-  return Math.max(listLogStarts(buf).length, 1)
+  return listLogStarts(buf).length
 }
 
 function applyPredictor(pred: number, i: number, last: Int32Array, prev2: Int32Array, current: Int32Array, ctx: Ctx): number {
@@ -170,18 +160,21 @@ export async function parseBbl(
   logIndex: number,
   onProgress?: (frames: number) => void
 ) {
-  const logCount = countLogs(buf)
-  const start = findLogStart(buf, logIndex)
-  if (start === -1) throw new ParseError('лог не найден в файле')
+  const starts = listLogStarts(buf)
+  const logCount = starts.length
+  const start = starts[logIndex]
+  if (start === undefined) throw new ParseError('лог не найден в файле')
+  const next = starts[logIndex + 1]
+  const end = next ?? buf.length
 
   // Parse "H key:value" lines, remembering order because Field I predictor/encoding headers repeat for P-frames
   const headerOrder: { key: string; value: string }[] = []
   {
     let p = start
-    while (p + 2 < buf.length && buf[p] === 0x48 && buf[p + 1] === 0x20) {
+    while (p + 2 < end && buf[p] === 0x48 && buf[p + 1] === 0x20) {
       p += 2
       let line = ''
-      while (p < buf.length && buf[p] !== 0x0a) line += String.fromCharCode(buf[p++])
+      while (p < end && buf[p] !== 0x0a) line += String.fromCharCode(buf[p++])
       p++
       const colon = line.indexOf(':')
       if (colon !== -1) headerOrder.push({ key: line.slice(0, colon).trim(), value: line.slice(colon + 1) })
@@ -202,7 +195,7 @@ export async function parseBbl(
     return ''
   }
 
-  const headers: BblHeaders = {}
+  const headers: BblHeaders = Object.create(null)
   for (const h of headerOrder) if (!(h.key in headers)) headers[h.key] = h.value
 
   const names = (fieldHeader('I', 'name', 0) || '')
@@ -324,7 +317,7 @@ export async function parseBbl(
     }
   }
 
-  const r = new ByteReader(buf)
+  const r = new ByteReader(buf.subarray(0, end))
   r.pos = start
   // skip the header lines we already indexed
   while (r.remaining > 1 && r.peek() === 0x48 && r.buf[r.pos + 1] === 0x20) {
@@ -335,8 +328,8 @@ export async function parseBbl(
   try {
     for (;;) {
       if (r.remaining < 1) {
-        stopReason = 'конец файла'
-        truncated = frameCount === 0
+        stopReason = next === undefined ? 'конец файла без LOG_END' : 'начало следующего лога в файле'
+        truncated = frameCount === 0 || next === undefined
         break
       }
       const type = r.u8()
@@ -360,6 +353,7 @@ export async function parseBbl(
         try {
           skipEvent(r, ev)
         } catch (e) {
+          truncated = true
           stopReason = e instanceof ParseError ? e.message : 'ошибка события: ' + String(e)
           break
         }
@@ -368,13 +362,10 @@ export async function parseBbl(
       } else if (type === 0x47) {
         skipGps('G')
       } else if (type === 0x48) {
-        // 'H' — GPS home frame, or start of the next log ("H Product:...")
-        if (r.remaining > 9 && asciiAt(buf, r.pos, 9) === ' Product:') {
-          stopReason = 'начало следующего лога в файле'
-          break
-        }
+        // 'H' — GPS home frame. Следующая запись находится за границей буфера.
         skipGps('H')
       } else {
+        truncated = true
         stopReason = 'неизвестный тип фрейма 0x' + type.toString(16)
         break
       }
@@ -396,7 +387,8 @@ export async function parseBbl(
     stopReason = e instanceof ParseError ? e.message : 'ошибка разбора: ' + String(e)
   }
 
-  const data: FieldData = {}
+  const data: FieldData = Object.create(null)
+  const highResolution = Number(firstHeader('blackbox_high_resolution')) === 1
   for (let s = 0; s < storedIdx.length; s++) {
     const name = names[storedIdx[s]]
     // time/loopIteration grow beyond Float32 integer precision — keep them in 64 bits
@@ -404,6 +396,9 @@ export async function parseBbl(
       name === 'time' || name === 'loopIteration'
         ? new Float64Array(buckets[s])
         : new Float32Array(buckets[s])
+    if (highResolution && /^(gyroADC|gyroUnfilt|rcCommand|setpoint)\[\d+\]$/.test(name) && name !== 'setpoint[3]') {
+      for (let i = 0; i < frameCount; i++) data[name][i] /= 10
+    }
   }
 
   let loopHz = 0
@@ -411,11 +406,14 @@ export async function parseBbl(
   // time в BF — uint32 мкс, переполняется через ~71.6 мин: разворачиваем в монотонную шкалу
   if (times && times.length > 1) {
     const WRAP_US = 4294967296
-    const HALF = 2147483648
     let offset = 0
+    let previous = times[0] >>> 0
+    times[0] = previous
     for (let i = 1; i < times.length; i++) {
-      if (times[i] < times[i - 1] - HALF) offset += WRAP_US
-      times[i] = times[i] + offset
+      const current = times[i] >>> 0
+      if (previous - current > WRAP_US / 2) offset += WRAP_US
+      times[i] = current + offset
+      previous = current
     }
   }
   const durationMs = times && times.length > 1 ? (times[times.length - 1] - times[0]) / 1000 : 0
@@ -440,7 +438,7 @@ export async function parseBbl(
     loopHz,
     durationMs,
     motorCount: motor0Index === -1 ? 0 : names.filter((x) => x.startsWith('motor[')).length,
-    gyroRes: 1,
+    gyroRes: highResolution ? 0.1 : 1,
     logIndex,
     logCount,
   }
@@ -449,6 +447,14 @@ export async function parseBbl(
 
 export function getField(log: ParsedLog, name: string): NumArr | null {
   return log.data[name] || null
+}
+
+export function getThrottlePct(log: ParsedLog): NumArr | null {
+  const mixer = getField(log, 'setpoint[3]')
+  const source = mixer ?? getField(log, 'rcCommand[3]')
+  if (!source) return null
+  const offset = mixer ? 0 : 1000
+  return Float32Array.from(source, (value) => Math.min(100, Math.max(0, (value - offset) / 10)))
 }
 
 export function getVec(log: ParsedLog, base: string, count: number): (NumArr | null)[] {

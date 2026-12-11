@@ -12,7 +12,7 @@ export default function LogInfoBar(props: {
 }) {
   const { log, fileName, sizes, switching, error, onSelectLog } = props
   const h = log?.headers ?? {}
-  const fw = [h['Firmware type'], h['Firmware revision']].filter(Boolean).join(' ')
+  const fw = h['Firmware revision'] || h['Firmware type']
   const craft = h['Craft name'] || '—'
   const items: [string, string][] = log
     ? [
@@ -21,7 +21,7 @@ export default function LogInfoBar(props: {
         ['Коптер', craft],
         ['Длительность', (log.durationMs / 1000).toFixed(1) + ' с'],
         ['Фреймов', log.frameCount.toLocaleString('ru-RU')],
-        ['Частота петли', log.loopHz ? log.loopHz + ' Гц' : '—'],
+        ['Частота записи', log.loopHz ? log.loopHz + ' Гц' : '—'],
         ['Моторов', String(log.motorCount || '—')],
       ]
     : [

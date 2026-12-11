@@ -188,7 +188,7 @@ export default function BuildPanel(props: {
       <CardHeader className="pb-3">
         <CardTitle className="text-base flex items-center gap-2">
           <Wrench className="w-4 h-4 text-primary" />
-          Шаг 3. Сборка и вес
+          Сборка и вес
         </CardTitle>
       </CardHeader>
       <CardContent className="space-y-3">

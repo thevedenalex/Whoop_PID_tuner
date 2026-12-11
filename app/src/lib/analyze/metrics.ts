@@ -5,9 +5,23 @@
 //  - I-term load at hover
 
 import type { NumArr, ParsedLog } from '../bbl/types'
-import { getVec, getField } from '../bbl/parser'
+import { getVec, getField, getThrottlePct } from '../bbl/parser'
 
 export interface AxisMetrics {
+  tracking: {
+    windows: number
+    lagMs: number
+    gain: number
+    errorDps: number
+    directPct: number
+    rippleDps: number
+    offsetMs: number
+    leadShare: number
+    lagShare: number
+    excessFraction: number
+    deficitFraction: number
+    worstAtMs: number
+  } | null
   events: number
   overshootPct: number | null
   riseMs: number | null
@@ -60,11 +74,109 @@ export interface LogMetrics {
 }
 
 const EMPTY_AXIS: AxisMetrics = {
+  tracking: null,
   events: 0,
   overshootPct: null,
   riseMs: null,
   settleMs: null,
   delayMs: null,
+}
+
+// Сопоставляем изменения команды и гироскопа после компенсации сдвига.
+// Отдельные окна дают равный вес коротким и длинным манёврам.
+function measureTracking(command: NumArr, gyro: NumArr, time: NumArr, valid: Uint8Array, hz: number) {
+  const width = Math.round(hz * 0.2)
+  const maxLag = Math.round(hz * 0.04)
+  const stride = Math.max(1, Math.round(hz / 500))
+  const samples: { direct: number; ripple: number; offset: number; gain: number; error: number; lag: number; at: number }[] = []
+  for (let start = 0; start + width + maxLag <= time.length; start += width + maxLag) {
+    const end = start + width
+    let clean = true
+    for (let i = start; i < end + maxLag; i++) {
+      const dt = time[i] - time[i - 1]
+      if (!valid[i] || (i > start && (dt <= 0 || dt > 3e6 / hz))) {
+        clean = false
+        break
+      }
+    }
+    if (!clean) continue
+    let sum = 0
+    let squares = 0
+    let count = 0
+    for (let i = start; i < end; i += stride) {
+      sum += command[i]
+      squares += command[i] ** 2
+      count++
+    }
+    const variance = squares - sum * sum / count
+    if (variance < count * 25 ** 2) continue
+    let bestError = Infinity
+    let bestLag = 0
+    let gain = 0
+    let correlation = 0
+    for (let lag = 0; lag <= maxLag; lag += Math.max(1, Math.round(hz / 1000))) {
+      let total = 0
+      let energy = 0
+      let cross = 0
+      let error = 0
+      for (let i = start; i < end; i += stride) {
+        const actual = gyro[i + lag]
+        total += actual
+        energy += actual * actual
+        cross += actual * command[i]
+        error += (actual - command[i]) ** 2
+      }
+      if (error >= bestError) continue
+      const covariance = cross - sum * total / count
+      const gyroVariance = energy - total * total / count
+      bestError = error
+      bestLag = lag
+      gain = covariance / variance
+      correlation = gyroVariance > 0 ? covariance / Math.sqrt(variance * gyroVariance) : 0
+    }
+    if (correlation < 0.8 || gain < 0.4 || gain > 1.8 || bestLag === maxLag) continue
+    // Сравниваем в исходном времени. Проекция ошибки на скорость изменения
+    // команды даёт знак сдвига, в том числе при опережении гироскопом.
+    const h = Math.max(1, Math.round(hz * 0.005))
+    let direct = 0, ripple = 0, projection = 0, energy = 0, inner = 0
+    for (let i = start; i < end; i += stride) {
+      const error = gyro[i] - command[i]
+      direct += error ** 2
+      if (i - h < start || i + h >= end) continue
+      const slope = 1000 * (command[i + h] - command[i - h]) / (time[i + h] - time[i - h])
+      projection -= error * slope
+      energy += slope ** 2
+      ripple += (error - (gyro[i - h] - command[i - h] + gyro[i + h] - command[i + h]) / 2) ** 2
+      inner++
+    }
+    if (!inner) continue
+    samples.push({
+      direct: 100 * Math.sqrt(direct / variance), ripple: Math.sqrt(ripple / inner),
+      offset: energy ? projection / energy : 0,
+      gain, error: Math.sqrt(bestError / count),
+      lag: (time[start + bestLag] - time[start]) / 1000,
+      at: (time[start] - time[0]) / 1000,
+    })
+  }
+  if (!samples.length) return null
+  const median = (key: 'direct' | 'ripple' | 'offset' | 'gain' | 'lag' | 'error') => {
+    const values = samples.map((sample) => sample[key]).sort((a, b) => a - b)
+    return (values[Math.floor((values.length - 1) / 2)] + values[Math.floor(values.length / 2)]) / 2
+  }
+  return {
+    windows: samples.length,
+    lagMs: median('lag'),
+    gain: median('gain'),
+    errorDps: median('error'),
+    directPct: median('direct'),
+    rippleDps: median('ripple'),
+    offsetMs: median('offset'),
+    leadShare: samples.filter(s => s.offset < -0.5).length / samples.length,
+    lagShare: samples.filter(s => s.offset > 0.5).length / samples.length,
+    excessFraction: samples.filter((sample) => sample.gain > 1.12).length / samples.length,
+    deficitFraction: samples.filter((sample) => sample.gain < 0.88).length / samples.length,
+    worstAtMs: samples.reduce((a, b) => a.error > b.error ? a : b).at,
+  }
 }
 
 function movingAverage(src: NumArr, win: number): Float32Array {
@@ -91,17 +203,14 @@ function rms(v: number[]): number {
 export function analyzeLog(log: ParsedLog): LogMetrics {
   const notes: string[] = []
   const gyro = getVec(log, 'gyroADC', 3)
-  let sp = getVec(log, 'setpoint', 3)
-  let hasSetpoint = sp.every((x) => x !== null)
-  if (!hasSetpoint) {
-    sp = getVec(log, 'rcCommand', 3)
-    hasSetpoint = sp.every((x) => x !== null)
-    if (hasSetpoint) notes.push('Поле setpoint отсутствует — использован rcCommand (старая прошивка, точность ниже)')
-  }
+  const sp = getVec(log, 'setpoint', 3)
+  const hasSetpoint = sp.every((x) => x !== null)
   const hasGyro = gyro.every((x) => x !== null)
   const motors = getVec(log, 'motor', log.motorCount || 4)
   const hasMotors = motors.length > 0 && motors.every((x) => x !== null) && log.motorCount > 0
-  const throttleRaw = getField(log, 'setpoint[3]') || getField(log, 'rcCommand[3]')
+  const throttleRaw = getThrottlePct(log)
+  const [motorLow, motorHigh] = (log.headers['motorOutput'] ?? '').split(',').map(Number)
+  const motorRange = motorHigh - motorLow
   const axisI = getVec(log, 'axisI', 3)
   const time = getField(log, 'time')
   const n = time ? time.length : 0
@@ -121,15 +230,15 @@ export function analyzeLog(log: ParsedLog): LogMetrics {
     hasSetpoint,
     hasMotors,
     notes,
-    flight: { flightPct: 100, groundPct: 0, crashPinPct: 0, frames: 0 },
+    flight: { flightPct: 0, groundPct: 0, crashPinPct: 0, frames: 0 },
     excluded: [],
   }
 
-  if (!time || n < 100) {
+  if (!time || n < 100 || !log.loopHz) {
     notes.push('Слишком мало фреймов для анализа')
     return metrics
   }
-  const hz = log.loopHz || 1000
+  const hz = log.loopHz
   const dtMs = 1000 / hz
   const t0 = time[0]
   const ms = (i: number) => (time[i] - t0) / 1000
@@ -141,23 +250,6 @@ export function analyzeLog(log: ParsedLog): LogMetrics {
   const crashMark = new Uint8Array(n)
   let hasFlightSignal = false
   {
-    // нормированный газ, %: setpoint[3] — миксерный газ 0..1000, rcCommand[3] — мкс 1000..2000
-    let thrKnown = false
-    const thrPct = new Float32Array(n)
-    if (throttleRaw) {
-      let mn = Infinity
-      let mx = -Infinity
-      for (let i = 0; i < n; i++) {
-        const v = throttleRaw[i]
-        if (v < mn) mn = v
-        if (v > mx) mx = v
-      }
-      const isMixerScale = mx <= 1100 && mn >= 0
-      thrKnown = true
-      for (let i = 0; i < n; i++) {
-        thrPct[i] = isMixerScale ? throttleRaw[i] / 10 : (throttleRaw[i] - 1000) / 10
-      }
-    }
     // модуль угловой скорости по гироскопу
     const gyroMag = hasGyro ? new Float32Array(n) : null
     if (gyroMag) {
@@ -170,16 +262,16 @@ export function analyzeLog(log: ParsedLog): LogMetrics {
         gyroMag[i] = m
       }
     }
-    if (thrKnown || gyroMag) {
+    if (throttleRaw || gyroMag) {
       hasFlightSignal = true
       for (let i = 0; i < n; i++) {
         const flying =
-          (thrKnown && thrPct[i] > 3) || (gyroMag !== null && gyroMag[i] > 25)
+          (throttleRaw !== null && throttleRaw[i] > 3) || (gyroMag !== null && gyroMag[i] > 25)
         mask[i] = flying ? 1 : 0
       }
     }
     // пины моторов: все моторы у упора без движения стиков дольше ~1.2 с
-    if (hasMotors && hasSetpoint) {
+    if (hasMotors && hasSetpoint && motorRange > 0) {
       const stickMag = new Float32Array(n)
       for (let i = 0; i < n; i++) {
         let m = 0
@@ -190,9 +282,7 @@ export function analyzeLog(log: ParsedLog): LogMetrics {
         stickMag[i] = m
       }
       const mm = motors as NumArr[]
-      let motorMax = -Infinity
-      for (const arr of mm) for (let i = 0; i < n; i++) if (arr[i] > motorMax) motorMax = arr[i]
-      const pinLimit = motorMax > 1500 ? 1900 : 950
+      const pinLimit = motorHigh - 0.05 * motorRange
       const minRun = Math.round(1200 / dtMs)
       const pad = Math.round(300 / dtMs)
       let runStart = -1
@@ -202,7 +292,7 @@ export function analyzeLog(log: ParsedLog): LogMetrics {
         const pinned = i < n && minM >= pinLimit && stickMag[i] < 60
         if (pinned && runStart < 0) runStart = i
         if ((!pinned || i === n) && runStart >= 0) {
-          const runEnd = pinned && i === n ? i : i
+          const runEnd = i
           if (runEnd - runStart >= minRun) {
             for (let k = Math.max(0, runStart - pad); k < Math.min(n, runEnd + pad); k++) {
               mask[k] = 0
@@ -276,23 +366,18 @@ export function analyzeLog(log: ParsedLog): LogMetrics {
   }
 
   // ---------- throttle & noise ----------
-  if (throttleRaw && hasGyro) {
-    const thNorm = new Float32Array(n)
-    let thMin = Infinity
-    let thMax = -Infinity
-    for (let i = 0; i < n; i++) {
-      const v = throttleRaw[i]
-      if (v < thMin) thMin = v
-      if (v > thMax) thMax = v
-    }
-    const range = Math.max(thMax - thMin, 1)
+  if (throttleRaw && metrics.flight.frames) {
     let thSum = 0
-    for (let i = 0; i < n; i++) {
-      thNorm[i] = (throttleRaw[i] - thMin) / range
-      thSum += thNorm[i]
-    }
-    metrics.throttleMeanPct = (thSum / n) * 100
+    for (let i = 0; i < n; i++) if (mask[i]) thSum += throttleRaw[i]
+    metrics.throttleMeanPct = thSum / metrics.flight.frames
+  }
 
+  if (throttleRaw && hasGyro && hasSetpoint && metrics.flight.frames) {
+    const sorted: number[] = []
+    for (let i = 0; i < n; i++) if (mask[i]) sorted.push(throttleRaw[i])
+    sorted.sort((a, b) => a - b)
+    const p40 = sorted[Math.floor(sorted.length * 0.4)]
+    const p90 = sorted[Math.floor(sorted.length * 0.9)]
     const win = Math.max(5, Math.round(hz * 0.025))
     // exclude manoeuvre frames from noise estimates: any notable stick input or fast rotation
     const maWin = Math.max(5, Math.round(hz * 0.1))
@@ -317,50 +402,37 @@ export function analyzeLog(log: ParsedLog): LogMetrics {
     for (let a = 0; a < 3; a++) {
       if (!gyro[a]) continue
       const ma = movingAverage(gyro[a] as NumArr, win)
-      // percentile thresholds считаем только по фреймам полёта
-      const sorted: number[] = []
-      for (let i = 0; i < n; i++) if (mask[i]) sorted.push(thNorm[i])
-      sorted.sort((x, y) => x - y)
-      const p40 = sorted[Math.floor(sorted.length * 0.4)]
-      const p90 = sorted[Math.floor(sorted.length * 0.9)]
       for (let i = Math.max(win, maWin); i < n; i++) {
         if (!quiet[i]) continue
         const hp = (gyro[a] as NumArr)[i] - ma[i]
-        if (thNorm[i] < p40) hoverNoise.push(hp)
-        else if (thNorm[i] > p90) fullNoise.push(hp)
+        if (throttleRaw[i] <= p40 && throttleRaw[i] < p90) hoverNoise.push(hp)
+        else if (throttleRaw[i] >= p90 && throttleRaw[i] >= 60) fullNoise.push(hp)
       }
     }
     if (hoverNoise.length > 100) metrics.noiseHoverDps = rms(hoverNoise)
     if (fullNoise.length > 100) metrics.noiseFullDps = rms(fullNoise)
-    if (metrics.noiseHoverDps && metrics.noiseFullDps) {
+    if (metrics.noiseHoverDps !== null && metrics.noiseFullDps !== null) {
       metrics.noiseRatio = metrics.noiseFullDps / Math.max(metrics.noiseHoverDps, 0.1)
     }
   }
 
   // ---------- motor saturation ----------
-  if (hasMotors) {
+  if (hasMotors && motorRange > 0 && metrics.flight.frames) {
     const mm = motors as NumArr[]
     let satCount = 0
-    let total = 0
-    let motorMax = -Infinity
-    for (let m = 0; m < mm.length; m++) for (let i = 0; i < n; i++) if (mm[m][i] > motorMax) motorMax = mm[m][i]
-    const limit = motorMax > 1500 ? 1950 : 980
-    const base = motorMax > 1500 ? 1000 : 0
+    const limit = motorHigh - 0.02 * motorRange
     for (let i = 0; i < n; i++) {
       if (!mask[i]) continue
-      let frameMax = -Infinity
-      for (let m = 0; m < mm.length; m++) if (mm[m][i] > frameMax) frameMax = mm[m][i]
-      if (frameMax > base) total++
-      if (frameMax >= limit) satCount++
+      if (mm.some((motor) => motor[i] >= limit)) satCount++
     }
-    metrics.motorSatPct = total > 0 ? (satCount / total) * 100 : null
+    metrics.motorSatPct = (satCount / metrics.flight.frames) * 100
   }
 
   // ---------- I-term at hover ----------
   if (axisI.every((x) => x !== null)) {
     if (throttleRaw) {
       const sorted: number[] = []
-      for (let i = 0; i < n; i++) sorted.push(throttleRaw[i])
+      for (let i = 0; i < n; i++) if (mask[i]) sorted.push(throttleRaw[i])
       sorted.sort((x, y) => x - y)
       const lo = sorted[Math.floor(sorted.length * 0.2)]
       const hi = sorted[Math.floor(sorted.length * 0.45)]
@@ -380,15 +452,29 @@ export function analyzeLog(log: ParsedLog): LogMetrics {
     }
   }
 
+  if (hz >= 100 && hasGyro && hasSetpoint) {
+    const valid = mask.slice()
+    if (hasMotors && motorRange > 0) {
+      const limit = motorHigh - 0.02 * motorRange
+      for (const motor of motors) {
+        if (!motor) continue
+        for (let i = 0; i < n; i++) if (motor[i] >= limit) valid[i] = 0
+      }
+    }
+    for (let a = 0; a < 3; a++) {
+      metrics.axes[a].tracking = measureTracking(sp[a] as NumArr, gyro[a] as NumArr, time, valid, hz)
+    }
+  }
+
   // ---------- step response ----------
-  if (hasGyro && hasSetpoint) {
+  if (hasGyro && hasSetpoint && hz >= 100) {
     const preMs = 40
     const postMs = 260
     const preN = Math.round(preMs / dtMs)
     const postN = Math.round(postMs / dtMs)
     const stepThresh = 120 // deg/s
     const quietThresh = 40
-    const minGap = Math.round(180 / dtMs)
+    const transitionN = Math.max(1, Math.round(25 / dtMs))
 
     const allDelays: number[] = []
     for (let a = 0; a < 3; a++) {
@@ -403,32 +489,23 @@ export function analyzeLog(log: ParsedLog): LogMetrics {
         }
         const v = Math.abs(spArr[i])
         if (v > stepThresh && Math.abs(spArr[i - 1]) <= stepThresh) {
-          // окно события должно быть в чистом полёте (не менее 70% фреймов)
-          let maskHits = 0
-          for (let k = i - preN; k < i + postN; k++) maskHits += mask[k]
-          if (maskHits / (preN + postN) < 0.7) {
-            i++
+          const start = i - preN
+          const end = i + postN - 1
+          const target = spArr[end]
+          let steady = Math.abs(target) > stepThresh && Math.sign(target) === Math.sign(spArr[i])
+          for (let k = start; steady && k <= end; k++) {
+            if (!mask[k] || (k > start && (time[k] <= time[k - 1] || time[k] - time[k - 1] > dtMs * 3000))) {
+              steady = false
+            } else if (k < i) {
+              steady = Math.abs(spArr[k]) <= quietThresh && Math.abs(gArr[k]) <= quietThresh
+            } else if (k >= i + transitionN) {
+              steady = Math.abs(spArr[k] - target) <= Math.abs(target) * 0.12
+            }
+          }
+          if (steady) {
+            events.push({ idx: i, target })
+            i += postN
             continue
-          }
-          // check quiet history
-          let quiet = true
-          for (let k = i - preN; k < i; k++) {
-            if (Math.abs(spArr[k]) > quietThresh) {
-              quiet = false
-              break
-            }
-          }
-          if (quiet) {
-            // find plateau target (median of last 40ms)
-            const plateau: number[] = []
-            for (let k = i + postN - Math.round(40 / dtMs); k < i + postN; k++) plateau.push(spArr[k])
-            plateau.sort((x, y) => x - y)
-            const target = plateau[Math.floor(plateau.length / 2)]
-            if (Math.abs(target) > stepThresh) {
-              events.push({ idx: i, target })
-              i += minGap
-              continue
-            }
           }
         }
         i++
@@ -439,7 +516,7 @@ export function analyzeLog(log: ParsedLog): LogMetrics {
       const settles: number[] = []
       const delays: number[] = []
 
-      for (const ev of events) {
+      for (const [eventIndex, ev] of events.entries()) {
         const tgt = ev.target
         const s0 = spArr[ev.idx - 1]
         const step = tgt - s0
@@ -464,18 +541,17 @@ export function analyzeLog(log: ParsedLog): LogMetrics {
         const isp = t10sp(ev.idx)
         const ig = t10g(ev.idx)
         if (isp >= 0 && ig >= 0) {
-          const d = (ig - isp) * dtMs
+          const d = ms(ig) - ms(isp)
           delays.push(d)
           allDelays.push(d)
         }
         // overshoot
         let peak = 0
         for (let k = ev.idx; k < win1; k++) {
-          const rel = (gArr[k] - g0) * Math.sign(step)
+          const rel = (gArr[k] - tgt) * Math.sign(step)
           if (rel > peak) peak = rel
         }
-        const os = ((peak - Math.abs(step)) / Math.abs(step)) * 100
-        if (os > -50 && os < 200) overshoots.push(os)
+        overshoots.push(peak / Math.abs(step) * 100)
         // rise 10-90 (on gyro)
         let t10 = -1
         let t90 = -1
@@ -487,20 +563,19 @@ export function analyzeLog(log: ParsedLog): LogMetrics {
             break
           }
         }
-        if (t10 >= 0 && t90 > t10) rises.push((t90 - t10) * dtMs)
+        if (t10 >= 0 && t90 >= t10) rises.push(ms(t90) - ms(t10))
         // settle: last sample outside ±15% of step
-        let settleIdx = -1
-        for (let k = win1 - 1; k > ev.idx; k--) {
-          const rel = Math.abs((gArr[k] - g0) * Math.sign(step)) - Math.abs(step)
-          if (Math.abs(rel) > Math.abs(step) * 0.15) {
-            settleIdx = k
+        let settleIdx = ev.idx
+        for (let k = win1 - 1; k >= ev.idx; k--) {
+          if (Math.abs(gArr[k] - tgt) > Math.abs(step) * 0.15) {
+            settleIdx = k + 1
             break
           }
         }
-        settles.push(settleIdx > 0 ? (settleIdx - ev.idx) * dtMs : postMs)
+        if (settleIdx < win1) settles.push(ms(settleIdx) - ms(ev.idx))
 
-        // keep a few traces for charts (roll & pitch only, max 8)
-        if (a < 2 && metrics.steps.length < 8) {
+        // Keep up to four traces per plotted axis.
+        if (a < 2 && eventIndex < 4) {
           const trace: { t: number; sp: number; gyro: number }[] = []
           const stride = Math.max(1, Math.round((win1 - win0) / 140))
           for (let k = win0; k < win1; k += stride) {
@@ -517,9 +592,6 @@ export function analyzeLog(log: ParsedLog): LogMetrics {
       m.riseMs = med(rises)
       m.settleMs = med(settles)
       m.delayMs = med(delays)
-      if (a === 2 && m.overshootPct === null) {
-        // yaw rarely has steps; nothing special
-      }
     }
     metrics.latencyMs = (() => {
       if (!allDelays.length) return null
@@ -529,6 +601,6 @@ export function analyzeLog(log: ParsedLog): LogMetrics {
   }
 
   if (!hasGyro) notes.push('В логе нет поля gyroADC — анализ отклика невозможен')
-  if (!hasSetpoint) notes.push('В логе нет setpoint/rcCommand — анализ отклика невозможен')
+  if (!hasSetpoint) notes.push('В логе нет setpoint — анализ отклика недоступен')
   return metrics
 }

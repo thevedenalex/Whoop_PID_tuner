@@ -19,10 +19,11 @@ import {
 } from 'recharts'
 import type { TuneResult } from '@/lib/tune/engine'
 import type { LogMetrics } from '@/lib/analyze/metrics'
-import type { LogSettings } from '@/lib/bbl/settings'
+import { LPF_TYPES, type LogSettings } from '@/lib/bbl/settings'
 import type { ParsedLog } from '@/lib/bbl/types'
 import { AXIS } from '@/lib/bbl/types'
 import LogCharts from '@/components/LogCharts'
+import { getField } from '@/lib/bbl/parser'
 
 function fmt(v: number | null, suffix = '', digits = 0): string {
   if (v === null || v === undefined) return '—'
@@ -46,14 +47,17 @@ function StatCard(props: { title: string; value: string; ok?: boolean | null; hi
 }
 
 export default function ResultsPanel(props: {
+  source?: string
   tune: TuneResult
   metrics: LogMetrics | null
   hasLog: boolean
   log: ParsedLog | null
   logSettings: LogSettings | null
+  tab: string
+  onTab: (tab: string) => void
 }) {
   const { tune, metrics, hasLog, log, logSettings } = props
-  const [copied, setCopied] = useState(false)
+  const [copiedText, setCopiedText] = useState('')
   const [chartAxis, setChartAxis] = useState(0)
   // ручные правки PID (ключ 'p_roll' и т.д., строка); null — правок нет
   const [pidDraft, setPidDraft] = useState(null as { [key: string]: string } | null)
@@ -74,43 +78,104 @@ export default function ResultsPanel(props: {
   }
   const pidDirty = pidDraft !== null && Object.values(pidDraft).some((v) => v !== '')
 
-  // CLI с учётом ручных правок PID: заменяем/добавляем set-строки
-  const cliLines = useMemo(() => {
-    if (!pidDirty) return tune.cli
-    const keys = AXIS.flatMap((ax) => (['p', 'i', 'd'] as const).map((l) => `${l}_${ax}`))
-    const lines = tune.cli.filter((l) => !keys.some((k) => l.startsWith('set ' + k + ' =')))
-    const add = AXIS.flatMap((ax) =>
-      (['p', 'i', 'd'] as const).map((l) => `set ${l}_${ax} = ${pidVal(ax as Ax, l)}`)
-    )
-    const saveIdx = lines.indexOf('save')
-    return saveIdx >= 0 ? [...lines.slice(0, saveIdx), ...add, ...lines.slice(saveIdx)] : [...lines, ...add]
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [pidDraft, pidDirty, tune])
+  const cliLines = tune.cli.filter((line) => line !== 'save')
+  const isDemo = log?.headers['Firmware revision']?.includes('(SYNTHETIC DEMO)')
+  if (isDemo && cliLines.length) cliLines.unshift('# Синтетический пример для демонстрации')
+  if (tune.cliAvailable && pidDirty) {
+    for (const axis of AXIS) {
+      for (const term of ['p', 'i', 'd'] as const) {
+        const key = term + '_' + axis
+        const draft = pidDraft?.[key]
+        if (!draft) continue
+        const index = cliLines.findIndex((line) => line.startsWith('set ' + key + ' ='))
+        if (index >= 0) cliLines.splice(index, 1)
+        const value = pidVal(axis, term)
+        if (value !== logSettings?.pid[axis][term]) cliLines.push('set ' + key + ' = ' + value)
+      }
+    }
+  }
+  const hasCommands = cliLines.some((line) => line.startsWith('set '))
+  if (hasCommands) cliLines.push('save')
 
+  const availableAxes = AXIS.map((_, axis) => Boolean(log &&
+    (getField(log, 'gyroADC[' + axis + ']') || getField(log, 'setpoint[' + axis + ']'))))
+  const shownAxis = availableAxes[chartAxis] ? chartAxis : availableAxes.indexOf(true)
+  const chartStep = metrics?.steps.find((step) => step.axis === shownAxis)
+  const tracking = metrics?.axes[shownAxis]?.tracking
+  const focusMs = tracking && tracking.windows >= 3 ? tracking.worstAtMs : null
   const chartData = useMemo(() => {
-    if (!metrics) return []
-    const ev = metrics.steps.find((s) => s.axis === chartAxis)
-    if (!ev) return []
-    return ev.trace.map((p) => ({ t: p.t, 'Сетпоинт': p.sp, 'Гироскоп': p.gyro }))
-  }, [metrics, chartAxis])
+    if (chartStep) return chartStep.trace.map((point) => ({
+      t: point.t, 'Сетпоинт': point.sp, 'Гироскоп': point.gyro,
+    }))
+    if (!log) return []
+    const time = getField(log, 'time')
+    const gyro = getField(log, 'gyroADC[' + shownAxis + ']')
+    const setpoint = getField(log, 'setpoint[' + shownAxis + ']')
+    const command = setpoint ?? gyro
+    if (!time?.length || !command) return []
+    const windowSize = Math.min(time.length, Math.max(100, Math.round((log.loopHz || 1000) * 1.5)))
+    let peak = 0
+    if (focusMs !== null) {
+      const target = time[0] + (focusMs + 100) * 1000
+      while (peak + 1 < time.length && time[peak] < target) peak++
+    } else {
+      for (let i = 1; i < time.length; i++) {
+        if (Math.abs(command[i]) > Math.abs(command[peak])) peak = i
+      }
+    }
+    const first = Math.max(0, Math.min(peak - Math.floor(windowSize / 2), time.length - windowSize))
+    const rows = []
+    const stride = Math.max(1, Math.ceil(windowSize / 400))
+    for (let i = first; i < first + windowSize; i += stride) {
+      rows.push({ t: (time[i] - time[first]) / 1000, 'Сетпоинт': setpoint?.[i], 'Гироскоп': gyro?.[i] })
+    }
+    return rows
+  }, [shownAxis, chartStep, focusMs, log])
 
-  const copyCli = () => {
-    void navigator.clipboard.writeText(cliLines.join('\n')).then(() => {
-      setCopied(true)
-      toast.success('CLI-команды скопированы — вставьте в Betaflight Configurator → CLI')
-      setTimeout(() => setCopied(false), 2000)
-    })
+  const cliText = cliLines.join('\n')
+  const copied = copiedText !== '' && copiedText === cliText
+  const copyCli = async () => {
+    try {
+      await navigator.clipboard.writeText(cliText)
+      setCopiedText(cliText)
+      toast.success('CLI-команды скопированы')
+      setTimeout(() => setCopiedText(''), 2000)
+    } catch {
+      toast.error('Буфер обмена недоступен. Выделите команды в поле и скопируйте вручную.')
+    }
   }
 
+  const cliBlock = (
+    <section className="space-y-3 rounded-xl border border-primary/25 bg-primary/5 p-4">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="min-w-0">
+          <h3 className="text-sm font-semibold">{isDemo ? 'Пример CLI · демо' : hasCommands ? 'Готовый CLI для Betaflight' :
+            tune.cliAvailable ? 'Корректировки не выбраны' : 'CLI недоступен'}</h3>
+          {props.source && <p className="break-all text-xs text-muted-foreground">{props.source}</p>}
+        </div>
+        {hasCommands && <Button size="sm" onClick={() => void copyCli()} className="gap-2">
+          {copied ? <CheckCircle2 className="size-4" /> : <Copy className="size-4" />}
+          {copied ? 'Скопировано' : 'Скопировать CLI'}
+        </Button>}
+      </div>
+      {hasCommands ? <>
+        <pre className="scroll-slim overflow-auto rounded-lg bg-black/50 p-3 font-mono-data text-xs leading-relaxed max-h-72">{cliText}</pre>
+        {!isDemo && <p className="text-xs text-muted-foreground">{hasLog
+          ? 'Сохраните резервную копию. Вставьте команды в CLI активного профиля из этого лога. Команда save сохранит изменения и перезагрузит контроллер.'
+          : 'Сверьте активный PID-профиль перед применением.'}</p>}
+      </> : <p className="text-sm text-muted-foreground">{tune.warnings[0] ??
+        'По доступным данным нет обоснованных изменений. Исходные настройки сохранены, вставлять команды не нужно.'}</p>}
+    </section>
+  )
   const score = tune.score
 
   return (
-    <Card className="min-h-[420px]">
+    <Card className="min-w-0 gap-4">
       <CardHeader className="pb-3">
         <div className="flex items-center justify-between flex-wrap gap-2">
-          <CardTitle className="text-base flex items-center gap-2">
+          <CardTitle className="text-lg flex items-center gap-2">
             <TerminalSquare className="w-4 h-4 text-primary" />
-            Рекомендации по тюну — {tune.frameClass} мм · AUW {tune.auw.toFixed(1)} г
+            Результаты настройки
           </CardTitle>
           {score !== null && (
             <Badge
@@ -123,14 +188,14 @@ export default function ResultsPanel(props: {
                     : 'border-red-500/50 text-red-400'
               }`}
             >
-              Оценка тюна: {score}/100
+              Оценка записи: {score}/100
             </Badge>
           )}
         </div>
       </CardHeader>
       <CardContent>
-        <Tabs defaultValue="pid">
-          <TabsList className="mb-4 grid h-auto w-full grid-cols-2 gap-[3px] sm:inline-flex sm:h-9 sm:w-fit">
+        <Tabs value={props.tab} onValueChange={props.onTab}>
+          <TabsList className="mb-4 h-auto flex w-full flex-wrap justify-start gap-1 p-1 sm:w-fit">
             <TabsTrigger value="pid">PID-таблица</TabsTrigger>
             <TabsTrigger value="analysis">Анализ лога</TabsTrigger>
             <TabsTrigger value="charts" disabled={!hasLog}>
@@ -144,7 +209,7 @@ export default function ResultsPanel(props: {
           <TabsContent value="pid" className="space-y-4">
             <div className="flex items-center gap-2 flex-wrap">
               <p className="text-xs text-muted-foreground">
-                Значения можно править вручную — изменения попадут в CLI diff.
+                {hasLog ? (tune.cliAvailable ? 'Итоговые PID по записи. Все изменения учтены в CLI.' : 'Автоматический экспорт для этой записи недоступен.') : tune.cliAvailable ? 'PID можно редактировать. Изменения попадут в CLI.' : 'Загрузите поддерживаемый лог с PID в заголовке, чтобы экспортировать изменения.'}
               </p>
               {pidDirty && (
                 <Button
@@ -173,34 +238,38 @@ export default function ResultsPanel(props: {
                     <TableCell className="capitalize font-medium">{ax}</TableCell>
                     {(['p', 'i', 'd'] as const).map((l) => (
                       <TableCell key={l} className="text-right">
-                        <input
+                        {hasLog ? <span className="font-mono-data">{logSettings ? tune.pid[ax][l] : '—'}</span> : <input
                           className={`w-16 bg-transparent border rounded px-1.5 py-0.5 text-right font-mono-data text-base focus:outline-none focus:border-primary ${
                             pidDirty && l + '_' + ax in (pidDraft ?? {})
                               ? 'border-amber-500/60 text-amber-300'
                               : 'border-border'
                           }`}
                           inputMode="numeric"
+                          aria-label={ax + ' ' + l.toUpperCase()}
+                          disabled={!tune.cliAvailable}
+                          onBlur={(e) => {
+                            if (e.target.value) setCell(ax, l, String(pidVal(ax, l)))
+                          }}
                           value={pidText(ax as Ax, l)}
                           onChange={(e) => setCell(ax as Ax, l, e.target.value)}
-                        />
+                        />}
                       </TableCell>
                     ))}
                   </TableRow>
                 ))}
               </TableBody>
             </Table>
-            <div className="grid grid-cols-2 md:grid-cols-3 gap-x-5 gap-y-2 text-xs">
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-x-5 gap-y-2 text-xs">
               {Object.entries(tune.filters).map(([k, v]) => (
-                <div key={k} className="flex justify-between gap-3 border-b border-border/50 py-1 [&:nth-child(2n)]:border-l [&:nth-child(2n)]:pl-3 md:[&:nth-child(3n+1)]:border-l-0 md:[&:nth-child(3n+1)]:pl-0 md:[&:nth-child(3n+2)]:border-l md:[&:nth-child(3n+2)]:pl-3 md:[&:nth-child(3n)]:border-l md:[&:nth-child(3n)]:pl-3">
+                <div key={k} className="flex min-w-0 justify-between gap-3 border-b border-border/50 py-1.5">
                   <span className="text-muted-foreground font-mono-data truncate">{k}</span>
-                  <span className="font-mono-data shrink-0">{v}</span>
+                  <span className="font-mono-data shrink-0">{k.endsWith('_type') ? LPF_TYPES[v] ?? v : v}</span>
                 </div>
               ))}
             </div>
             {!hasLog && (
               <p className="text-xs text-muted-foreground">
-                Без лога — это базовый гоночный тюн с поправкой на вес. Загрузите .bbl, чтобы
-                скорректировать по фактическому поведению.
+                Стартовый пресет · {tune.frameClass} мм · {tune.auw.toFixed(1)} г
               </p>
             )}
           </TabsContent>
@@ -253,7 +322,7 @@ export default function ResultsPanel(props: {
                         {fmt(metrics.axes[a].overshootPct, '%', 0)}
                         <span className="text-xs text-muted-foreground">
                           {' '}
-                          · {metrics.axes[a].events} шагов
+                          · {metrics.axes[a].events} ступ.
                         </span>
                       </div>
                       <div className="text-[11px] text-muted-foreground">
@@ -263,25 +332,24 @@ export default function ResultsPanel(props: {
                     </div>
                   ))}
                   <StatCard
-                    title="Шум в ховере"
+                    title="Шум на малом газе"
                     value={fmt(metrics.noiseHoverDps, ' °/с', 1)}
-                    ok={metrics.noiseHoverDps !== null && metrics.noiseHoverDps < 12}
                   />
                   <StatCard
                     title="Шум на газе"
                     value={fmt(metrics.noiseFullDps, ' °/с', 1)}
-                    ok={metrics.noiseFullDps !== null && metrics.noiseFullDps < 28}
-                    hint={metrics.noiseRatio !== null ? `x${metrics.noiseRatio.toFixed(1)} к ховеру` : undefined}
+                    ok={metrics.noiseFullDps === null ? null : metrics.noiseFullDps <= 28 && (metrics.noiseRatio ?? 0) <= 2.6}
+                    hint={metrics.noiseRatio !== null ? `×${metrics.noiseRatio.toFixed(1)} к малому газу` : undefined}
                   />
                   <StatCard
                     title="Моторы в упор"
                     value={fmt(metrics.motorSatPct, '%', 1)}
-                    ok={metrics.motorSatPct === null || metrics.motorSatPct < 3}
+                    ok={metrics.motorSatPct === null ? null : metrics.motorSatPct <= 3}
                   />
                   <StatCard
                     title="Задержка отклика"
                     value={fmt(metrics.latencyMs, ' мс')}
-                    ok={metrics.latencyMs === null || metrics.latencyMs < 25}
+                    ok={metrics.latencyMs === null ? null : metrics.latencyMs <= 25}
                   />
                 </div>
 
@@ -289,13 +357,14 @@ export default function ResultsPanel(props: {
                   <div className="rounded-md border p-3">
                     <div className="flex items-center gap-2 mb-2">
                       <Activity className="w-4 h-4 text-primary" />
-                      <span className="text-sm font-medium">Шаговый отклик</span>
+                      <span className="text-sm font-medium">{chartStep ? 'Шаговый отклик' : 'Фрагмент полёта'}</span>
                       <div className="ml-auto flex gap-1">
-                        {AXIS.slice(0, 2).map((ax, a) => (
+                        {AXIS.map((ax, a) => (
                           <Button
                             key={ax}
                             size="sm"
-                            variant={chartAxis === a ? 'default' : 'outline'}
+                            variant={shownAxis === a ? 'default' : 'outline'}
+                            disabled={!availableAxes[a]}
                             className="h-7 text-xs capitalize"
                             onClick={() => setChartAxis(a)}
                           >
@@ -308,7 +377,7 @@ export default function ResultsPanel(props: {
                       <ResponsiveContainer width="100%" height="100%">
                         <LineChart data={chartData} margin={{ top: 4, right: 8, bottom: 0, left: -18 }}>
                           <CartesianGrid stroke="hsl(210 18% 14%)" strokeDasharray="3 3" />
-                          <XAxis dataKey="t" tick={{ fontSize: 11 }} unit=" мс" stroke="hsl(200 10% 55%)" />
+                          <XAxis dataKey="t" type="number" domain={['dataMin', 'dataMax']} tick={{ fontSize: 11 }} tickFormatter={(value: number) => value.toFixed(0)} unit=" мс" stroke="hsl(200 10% 55%)" />
                           <YAxis tick={{ fontSize: 11 }} unit="°/с" stroke="hsl(200 10% 55%)" />
                           <Tooltip
                             contentStyle={{
@@ -318,22 +387,25 @@ export default function ResultsPanel(props: {
                             }}
                           />
                           <Legend wrapperStyle={{ fontSize: 12 }} />
-                          <ReferenceLine x={0} stroke="hsl(210 18% 25%)" />
-                          <Line type="stepAfter" dataKey="Сетпоинт" stroke="hsl(270 90% 66%)" dot={false} strokeWidth={2} isAnimationActive={false} />
+                          {chartStep && <ReferenceLine x={0} stroke="hsl(210 18% 25%)" />}
+                          <Line type="stepAfter" dataKey="Сетпоинт" stroke="hsl(var(--primary))" dot={false} strokeWidth={2} isAnimationActive={false} />
                           <Line type="monotone" dataKey="Гироскоп" stroke="hsl(45 90% 55%)" dot={false} strokeWidth={1.5} isAnimationActive={false} />
                         </LineChart>
                       </ResponsiveContainer>
                     </div>
-                    <p className="text-[11px] text-muted-foreground mt-1.5">
-                      Жёлтый догоняет голубой без перелёта и за ≤130 мс — это цель гоночного тюна.
-                    </p>
+                    {!chartStep && (
+                      <p className="mt-2 text-xs text-muted-foreground">
+                        {focusMs !== null
+                          ? 'Показан манёвр с максимальной ошибкой слежения среди отобранных участков, с ' + (focusMs / 1000).toFixed(2) + ' с записи.'
+                          : 'Показан участок вокруг максимальной команды или скорости вращения.'}
+                      </p>
+                    )}
                   </div>
                 ) : (
                   hasLog &&
                   metrics.hasGyro && (
                     <p className="text-sm text-muted-foreground">
-                      Не найдено чистых ступенек сетпоинта — для анализа отклика летайте резкими
-                      щелчками стика (из нейтрали).
+                      Для графика нужны временные метки и данные гироскопа или сетпоинта.
                     </p>
                   )
                 )}
@@ -351,27 +423,31 @@ export default function ResultsPanel(props: {
           </TabsContent>
 
           {/* ---------------- CLI ---------------- */}
-          <TabsContent value="cli" className="space-y-3">
-            <div className="flex items-center justify-between">
-              <p className="text-xs text-muted-foreground">
-                Вставьте в Betaflight Configurator → вкладка CLI → Enter
-              </p>
-              <Button size="sm" variant="outline" onClick={copyCli} className="gap-2">
-                {copied ? <CheckCircle2 className="w-4 h-4 text-emerald-400" /> : <Copy className="w-4 h-4" />}
-                Копировать
-              </Button>
-            </div>
-            <pre className="scroll-slim overflow-auto rounded-md bg-black/50 border p-4 text-xs font-mono-data leading-relaxed max-h-96">
-              {cliLines.join('\n')}
-            </pre>
-          </TabsContent>
+          <TabsContent value="cli">{cliBlock}</TabsContent>
 
           {/* ---------------- Why ---------------- */}
           <TabsContent value="why" className="space-y-3">
+            {hasLog && cliBlock}
+            {hasLog && tune.warnings.slice(hasCommands ? 0 : 1).map(w => <p key={w} className="text-xs text-amber-400">{w}</p>)}
+            {hasLog && tune.explanations.filter(e => !e.setting.startsWith('f_')).map(e => (
+              <p key={e.setting} className="text-sm"><strong>{e.setting} {e.from} → {e.to}</strong> · {e.reason}</p>
+            ))}
+            {tune.advice.length > 0 && (
+              <section className="space-y-3">
+                <h3 className="text-sm font-semibold">Рекомендации по полёту</h3>
+                {tune.advice.map(({ title, detail, action }) => (
+                  <div key={title} className="rounded-lg border bg-muted/40 p-3 space-y-1.5">
+                    <h4 className="text-sm font-semibold text-primary">{title}</h4>
+                    <p className="text-sm leading-relaxed">{action}</p>
+                    <p className="text-xs text-muted-foreground">{detail}</p>
+                  </div>
+                ))}
+              </section>
+            )}
             {logSettings && logSettings.hasPid && (
               <div className="rounded-md border bg-muted/40 px-3 py-3 space-y-2">
                 <div className="text-[11px] uppercase tracking-wide text-muted-foreground">
-                  Сейчас в дроне — прочитано из лога
+                  PID на момент записи
                 </div>
                 <div className="grid grid-cols-3 gap-2">
                   {AXIS.map((ax) => (
@@ -383,34 +459,20 @@ export default function ResultsPanel(props: {
                     </div>
                   ))}
                 </div>
-                <p className="text-[11px] text-muted-foreground font-mono-data">
-                  lpf2 {logSettings.filters['gyro_lpf2_static_hz']} Гц · dyn notch ×{logSettings.filters['dyn_notch_count']}{' '}
-                  (Q {(logSettings.filters['dyn_notch_q'] / 100).toFixed(1)},{' '}
-                  {logSettings.filters['dyn_notch_min_hz']}–{logSettings.filters['dyn_notch_max_hz']} Гц) · dterm dyn{' '}
-                  {logSettings.filters['dterm_lpf1_dyn_min_hz']}–{logSettings.filters['dterm_lpf1_dyn_max_hz']} Гц · TPA{' '}
-                  {logSettings.other['tpa_rate']}@{logSettings.other['tpa_breakpoint']} · iterm_relax{' '}
-                  {logSettings.other['iterm_relax_cutoff']} Гц · AG {logSettings.other['antigravity_gain']} · FF boost{' '}
-                  {logSettings.other['feedforward_boost']}
-                </p>
-                <p className="text-[11px] text-muted-foreground">
-                  Ниже — что меняется относительно этих значений. Обновите сборку и рейты, чтобы рекомендации совпали
-                  с вашим дроном.
-                </p>
               </div>
             )}
             <div className="rounded-md border bg-muted/40 px-3 py-3 space-y-2">
               <div className="text-[11px] uppercase tracking-wide text-muted-foreground">
-                Оценка задержки фильтров (групповая, по текущим настройкам)
+                Оценка задержки известных LPF
               </div>
               <div className="grid grid-cols-2 md:grid-cols-3 gap-2">
                 <StatCard
                   title="Задержка гироскопа"
                   value={tune.delay.gyroMs.toFixed(1) + ' мс'}
-                  hint={'LPF2 ' + tune.delay.lpf2 + ' Гц + dyn notch ×' + tune.delay.notchCount}
                 />
-                <StatCard title="Задержка D-term" value={tune.delay.dtermMs.toFixed(1) + ' мс'} hint="динамический + статический PT1" />
+                <StatCard title="Задержка D-term" value={tune.delay.dtermMs.toFixed(1) + ' мс'} />
                 <StatCard
-                  title="Итого фильтры"
+                  title="Сумма LPF"
                   value={tune.delay.totalMs.toFixed(1) + ' мс'}
                   hint={'гоночная база: ' + tune.delay.baseTotalMs.toFixed(1) + ' мс'}
                 />
@@ -427,16 +489,9 @@ export default function ResultsPanel(props: {
                   />
                 )}
                 <StatCard
-                  title={tune.delay.deltaMs === 0 ? 'Как у базы' : tune.delay.deltaMs < 0 ? 'Снято вялости' : 'Добавлено'}
+                  title="Относительно базы"
                   value={(tune.delay.deltaMs > 0 ? '+' : '') + tune.delay.deltaMs.toFixed(1) + ' мс'}
                   ok={tune.delay.deltaMs <= 0}
-                  hint={
-                    tune.delay.deltaMs === 0
-                      ? 'гоночные настройки фильтров без изменений'
-                      : tune.delay.deltaMs < 0
-                        ? 'меньше задержки относительно базы'
-                        : 'больше задержки ради стабильности'
-                  }
                 />
                 {metrics && metrics.latencyMs !== null && (
                   <StatCard
@@ -447,20 +502,18 @@ export default function ResultsPanel(props: {
                 )}
               </div>
               <p className="text-[11px] text-muted-foreground">
-                Feedforward: boost {tune.other['feedforward_boost']} · transition {tune.other['feedforward_transition']} — опережает
-                стик и компенсирует часть задержки. Ощутимая «вялость» = задержка фильтров + отклик из лога; PT1 оценён
-                как 1/(2π·f), нотч — на центре диапазона.
+                Низкочастотная оценка для минимального среза динамических LPF. RPM-фильтр и нотчи в сумму не входят.
               </p>
             </div>
-            {tune.explanations.length === 0 && (
+            {tune.explanations.length === 0 && !hasLog && (
               <p className="text-sm text-muted-foreground flex items-center gap-2">
                 <Info className="w-4 h-4" />
-                Корректировок нет — базовый тюн подходит под вашу сборку.
+                Автоматических корректировок нет.
               </p>
             )}
-            {tune.explanations.map((e, i) => (
+            {!hasLog && tune.explanations.map((e, i) => (
               <div key={i} className="rounded-md border bg-muted/40 px-3 py-2.5">
-                <div className="flex items-center gap-2 text-sm">
+                <div className="flex flex-wrap items-center gap-2 text-sm">
                   <span className="font-mono-data text-primary">{e.setting}</span>
                   <span className="text-muted-foreground line-through">{e.from}</span>
                   <span>→</span>
@@ -469,7 +522,7 @@ export default function ResultsPanel(props: {
                 <p className="text-xs text-muted-foreground mt-1">{e.reason}</p>
               </div>
             ))}
-            {tune.warnings.map((w, i) => (
+            {!hasLog && tune.warnings.map((w, i) => (
               <p key={'w' + i} className="text-xs text-amber-400/90 flex gap-1.5 items-start">
                 <AlertTriangle className="w-3.5 h-3.5 mt-0.5 shrink-0" />
                 {w}

@@ -40,6 +40,7 @@ export function clampAxisRates(a: AxisRates): AxisRates {
 // Свободно редактируемое числовое поле: пока идёт ввод, показываем черновик без
 // клампа (можно очистить и набрать с нуля), ограничения применяем к значению.
 function RateInput(props: {
+  id: string
   value: number
   onCommit: (v: number) => void
   className?: string
@@ -48,6 +49,7 @@ function RateInput(props: {
   const shown = draft !== null ? draft : String(props.value)
   return (
     <Input
+      id={props.id}
       type="number"
       value={shown}
       onFocus={() => setDraft(String(props.value))}
@@ -72,6 +74,7 @@ export default function RatesPanel(props: {
   fromLog: boolean
   profile: SharpnessProfile
   onProfile: (p: SharpnessProfile) => void
+  hasLog: boolean
 }) {
   const { rates, onChange } = props
   type RatesPatch = { roll?: AxisRates; pitch?: AxisRates; yaw?: AxisRates }
@@ -88,14 +91,14 @@ export default function RatesPanel(props: {
       <CardHeader className="pb-3">
         <CardTitle className="text-base flex items-center gap-2">
           <Gauge className="w-4 h-4 text-primary" />
-          Шаг 2. Рейты (Actual), на которых летаете
+          Рейты и отклик
         </CardTitle>
       </CardHeader>
       <CardContent className="space-y-4">
         <div className="space-y-1.5">
-          <Label className="text-[11px] text-muted-foreground">Профиль резкости</Label>
+          <Label htmlFor="tuning-profile" className="text-xs text-muted-foreground">{props.hasLog ? 'Цель отклика' : 'Профиль стартового пресета'}</Label>
           <Select value={props.profile} onValueChange={(v) => props.onProfile(v as SharpnessProfile)}>
-            <SelectTrigger className="h-8 text-xs">
+            <SelectTrigger id="tuning-profile" className="h-9 text-sm">
               <SelectValue />
             </SelectTrigger>
             <SelectContent>
@@ -106,10 +109,11 @@ export default function RatesPanel(props: {
                 Гоночный — баланс резкости и стабильности
               </SelectItem>
               <SelectItem value="sharp" className="text-xs">
-                Максимум — минимальная задержка, стопы по рельсам
+                Максимум — резкость и точность по сетпоинту
               </SelectItem>
             </SelectContent>
           </Select>
+          {props.hasLog && <p className="text-xs text-muted-foreground">CLI рассчитывается автоматически для выбранной цели. Исходные коэффициенты берутся из записи.</p>}
         </div>
         {axes.map(([key, name]) => {
           const a = rates[key]
@@ -120,16 +124,16 @@ export default function RatesPanel(props: {
               <div className="text-xs font-medium text-foreground/80">{name}</div>
               <div className="grid grid-cols-3 gap-2">
                 <div className="space-y-1 min-w-0">
-                  <Label className="text-[11px] text-muted-foreground">Центр, °/с</Label>
-                  <RateInput value={a.center} onCommit={(v) => setAxis({ center: v })} className="h-8 text-xs font-mono-data px-2" />
+                  <Label htmlFor={key + '-center'} className="text-xs text-muted-foreground">Центр, °/с</Label>
+                  <RateInput id={key + '-center'} value={a.center} onCommit={(v) => setAxis({ center: v })} className="h-9 text-sm font-mono-data px-2" />
                 </div>
                 <div className="space-y-1 min-w-0">
-                  <Label className="text-[11px] text-muted-foreground">Макс, °/с</Label>
-                  <RateInput value={a.max} onCommit={(v) => setAxis({ max: v })} className="h-8 text-xs font-mono-data px-2" />
+                  <Label htmlFor={key + '-max'} className="text-xs text-muted-foreground">Макс, °/с</Label>
+                  <RateInput id={key + '-max'} value={a.max} onCommit={(v) => setAxis({ max: v })} className="h-9 text-sm font-mono-data px-2" />
                 </div>
                 <div className="space-y-1 min-w-0">
-                  <Label className="text-[11px] text-muted-foreground">Экспо, %</Label>
-                  <RateInput value={a.expo} onCommit={(v) => setAxis({ expo: v })} className="h-8 text-xs font-mono-data px-2" />
+                  <Label htmlFor={key + '-expo'} className="text-xs text-muted-foreground">Экспо, %</Label>
+                  <RateInput id={key + '-expo'} value={a.expo} onCommit={(v) => setAxis({ expo: v })} className="h-9 text-sm font-mono-data px-2" />
                 </div>
               </div>
             </div>

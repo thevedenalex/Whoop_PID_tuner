@@ -17,13 +17,16 @@ for (const name of files) {
   const nLogs = countLogs(buf)
   console.log('=== ' + name + ' — логов в файле: ' + nLogs)
   let cleanEnds = 0
+  let emptyLogs = 0
   let totalFrames = 0
   for (let i = 0; i < nLogs; i++) {
     const t0 = Date.now()
     let line: string
     try {
       const log = await parseBbl(buf, i)
-      if (log.stopReason.indexOf('LOG_END') !== -1 || log.stopReason.indexOf('следующего лога') !== -1) cleanEnds++
+      if (log.truncated) process.exitCode = 1
+      else if (log.frameCount > 0) cleanEnds++
+      else emptyLogs++
       totalFrames += log.frameCount
       const dt = Date.now() - t0
       const m = analyzeLog(log)
@@ -58,10 +61,12 @@ for (const name of files) {
         ' (' + m.excluded.filter((s) => s.kind === 'crash').length + ' crash)',
       )
     } catch (e) {
+      process.exitCode = 1
       console.log('  [' + i + '] PARSE ERROR: ' + (e as Error).message)
     }
   }
-  console.log('  --- чистых завершений: ' + cleanEnds + '/' + nLogs + ', всего фреймов ' + totalFrames.toLocaleString('ru-RU'))
+  console.log('  --- чистых завершений: ' + cleanEnds + '/' + (nLogs - emptyLogs) +
+    ', пустых записей: ' + emptyLogs + ', всего фреймов ' + totalFrames.toLocaleString('ru-RU'))
 }
 }
 

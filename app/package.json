@@ -8,7 +8,8 @@
     "build": "tsc -b && vite build",
     "lint": "eslint .",
     "preview": "vite preview",
-    "test": "vitest run"
+    "test": "vitest run",
+    "test:logs": "esbuild scripts/run-log-tests.ts --bundle --platform=node --outfile=node_modules/.cache/pid-log-check.cjs && node node_modules/.cache/pid-log-check.cjs"
   },
   "dependencies": {
     "@hookform/resolvers": "^5.2.2",
